@@ -19,6 +19,10 @@ Pipeline per fiber
 4. Systematics sampled as nuisance parameters with Gaussian priors.
 5. Outputs: summary table, correlations, corner plots, trace, posterior-predictive fit,
    per-species contributions, chain (.npz), and the priors actually used (.json).
+6. (CNN_COMPARISON_FIG) comparison figure on the CNN's wavelength window: raw data vs
+   (a) the un-refined CNN spectrum, (b) a new direct plasmapy fit of the data (full prior box,
+   no CNN information) and (c) the Bayesian posterior-median spectrum, with residuals and a
+   parameter table.
 
 Priors travel to the pool workers inside `ctx` (no env-var / reload tricks), and TensorFlow is
 only imported in the main process, so macOS 'spawn' workers stay light.
@@ -56,12 +60,14 @@ except ImportError:
 # ================================================================
 shot      = 7237
 direction = 'n'
-FIBERS    = [13]
+FIBERS    = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]
+#shot       = 7232
+#direction  = 's'
+#FIBERS     = [6]
 RUN_IDS   = [1]     # >1 entry = independent repeat runs (different seeds)
 
 TS_ROOT  = '/Users/orenyang/Documents/UCSD_Lab/cornell_bz_paper/TS_analysis'
 PLOT_DIR = f"{TS_ROOT}/output/{shot}"
-
 
 def csv_path(fiber):
     return f'{TS_ROOT}/ts/0{shot}_TS_shot{direction}/0{shot}_TS_shot{direction}_fiber{fiber}.csv'
@@ -69,6 +75,8 @@ def csv_path(fiber):
 
 # ---- CNN prior narrowing ----------------------------------------------------
 USE_CNN        = True
+CNN_COMPARISON_FIG = True   # extra figure: data vs un-refined CNN vs direct plasmapy fit vs Bayes (CNN window).
+                            # Needs the CNN; with USE_CNN=False the CNN is then used for this figure only.
 CNN_MODULE     = "thomson_nn"   # file name without .py (must be importable)
 CNN_OUT_DIR    = "ts_big_zlookup"         # folder with meta.json + ts_model.keras
 USE_CNN_FOR    = ["log10_n", "T_e_0", "T_i_0", "T_i_1", "ion_speed_0", "ion_speed_1",
@@ -456,17 +464,26 @@ def _narrow(name, v, full, lo_open, hi_open):
     return float(lo), float(hi)
 
 
-def cnn_priors(df, full, rng):
-    """Returns (priors dict, info string). Falls back to `full` whenever the CNN can't be trusted."""
+def cnn_predict(df):
+    """Run the trained CNN once on this spectrum (no refinement).
+
+    Returns (dict, "") on success or (None, reason). The dict holds everything needed both for the
+    prior narrowing and for the comparison figure:
+      cnn, cfg, cx, model : the CNN module / config / context / Keras model
+      pr                  : full prediction dict (medians, quantiles, raw head outputs)
+      x, s, g             : spectrum on the CNN grid (max-normalised), instrument sigma / gamma [m]
+      fit, r2             : CNN-median spectrum on the CNN grid (None if the forward model failed), its R^2 vs x
+      wl_nm, params       : CNN wavelength grid [nm]; CNN median parameters in physical units (cnn.PHYS_NAMES order)
+    """
     try:
         cnn, cfg, cx, model = load_cnn()
     except Exception as e:
-        return dict(full), f"CNN could not be loaded ({type(e).__name__}: {e}) -> full priors"
+        return None, f"CNN could not be loaded ({type(e).__name__}: {e})"
 
     wl = df["wavelength_nm"].to_numpy(float)
     y = df["intensity"].to_numpy(float)
     if wl[0] > cx.wl_nm[0] + 0.01 or wl[-1] < cx.wl_nm[-1] - 0.01:
-        return dict(full), "spectrum does not cover the CNN wavelength grid -> full priors"
+        return None, "spectrum does not cover the CNN wavelength grid"
     o = np.argsort(wl)
     yg = np.interp(cx.wl_nm, wl[o], y[o])
     x = yg / yg.max()
@@ -477,9 +494,16 @@ def cnn_priors(df, full, rng):
     pr = cnn.predict(model, cx, x[None, :], [s], [g])
     try:
         fit = cx.forward_from_net(pr["med"][0], s, g)
-        r2 = 1 - np.var(x - fit) / np.var(x)
+        r2 = float(1 - np.var(x - fit) / np.var(x))
     except Exception:
-        r2 = -np.inf
+        fit, r2 = None, -np.inf
+    return dict(cnn=cnn, cfg=cfg, cx=cx, model=model, pr=pr, x=x, s=s, g=g, fit=fit, r2=r2,
+                wl_nm=np.asarray(cx.wl_nm), params=cx.to_phys(pr["med"])[0]), ""
+
+
+def cnn_priors(c, full, rng):
+    """c: dict from cnn_predict. Returns (priors dict, info string). Falls back to `full` if the CNN can't be trusted."""
+    cnn, cx, pr, r2 = c["cnn"], c["cx"], c["pr"], c["r2"]
     if r2 < CNN_MIN_R2:
         return dict(full), f"CNN spectrum R2 = {r2:.3f} < {CNN_MIN_R2} -> CNN ignored, full priors"
 
@@ -864,9 +888,170 @@ def plot_window(wl_nm, data):
 
 
 # ----------------------------------------------------------------
+# Comparison figure: data vs un-refined CNN vs direct plasmapy fit vs Bayesian posterior
+# (all restricted to the wavelength window the CNN was trained on)
+# ----------------------------------------------------------------
+def direct_window_fit(ctx, mask, run_id):
+    """Plain plasmapy fit of the raw data pixels selected by `mask` (= CNN window).
+
+    Differential evolution over the FULL prior box (box_limits()), nuisance parameters at nominal,
+    same forward model / Z lookup as the Bayesian run. No CNN information is used.
+    Returns ((params dict, best-fit spectrum, R^2), window data normalised to its own maximum).
+    """
+    sub = dict(ctx)
+    sub["wl_m"] = ctx["wl_m"][mask]
+    d = ctx["data"][mask]
+    sub["data"] = d / d.max()
+    lim = box_limits()
+    bounds = [lim[n] for n in PHYS_NAMES]
+
+    def obj(x):
+        p = dict(NOMINAL)
+        p.update(zip(PHYS_NAMES, x))
+        if not ratio_ok(p):
+            return 1e6
+        try:
+            m = predict(p, sub)
+        except Exception:
+            return 1e6
+        if not np.all(np.isfinite(m)):
+            return 1e6
+        return float(np.sum((m - sub["data"]) ** 2))
+
+    best = None
+    for t in range(DE_TRIES):
+        res = differential_evolution(obj, bounds, seed=run_id * 100 + 50 + t, **DE_KWS)
+        p = dict(NOMINAL)
+        p.update(zip(PHYS_NAMES, res.x))
+        fit = predict(p, sub)
+        r2 = float(1 - np.var(fit - sub["data"]) / np.var(sub["data"]))
+        logger.info(f"  direct window fit, DE try {t + 1}/{DE_TRIES}: R^2 = {r2:.4f}")
+        if best is None or r2 > best[2]:
+            best = (p, fit, r2)
+        if r2 >= R2_MIN:
+            break
+    return best, sub["data"]
+
+
+def _cmp_column(n_1e18, Te, Ti0, Ti1, v0, v1, v2, ve, f0, zne, zxe, r2):
+    """One column of the comparison table (speeds in m/s are converted to km/s here)."""
+    return [n_1e18, Te, Ti0, Ti1, v0 / 1e3, v1 / 1e3, v2 / 1e3, ve / 1e3, f0, zne, zxe, r2]
+
+
+def plot_cnn_comparison(ctx, c, bayes, summ, out_prefix, fiber, run_id):
+    """Figure: raw data in the CNN window + (i) un-refined CNN spectrum, (ii) new direct plasmapy fit,
+    (iii) Bayesian posterior-median spectrum (+68 % band); residuals below, parameter table on the right.
+
+    c     : dict from cnn_predict
+    bayes : (wl_nm, median, lo68, hi68) returned by plot_fit, on all data pixels, normalised to the global data max
+    """
+    cx = c["cx"]
+    lo_nm, hi_nm = float(c["wl_nm"][0]), float(c["wl_nm"][-1])
+    wl_all = ctx["wl_m"] * 1e9
+    mask = (wl_all >= lo_nm - 1e-6) & (wl_all <= hi_nm + 1e-6)
+    if mask.sum() < 20:
+        logger.warning(f"CNN comparison figure skipped: only {int(mask.sum())} data pixels inside "
+                       f"{lo_nm:.3f}-{hi_nm:.3f} nm")
+        return
+    logger.info(f"CNN comparison figure: {int(mask.sum())} data pixels in {lo_nm:.3f}-{hi_nm:.3f} nm")
+
+    # ---- (ii) direct fit of the raw data in the window ----------------------------------
+    (p_d, fit_d, _), data_w = direct_window_fit(ctx, mask, run_id)
+    wl_w = wl_all[mask]
+
+    def r2f(m):
+        return float(1 - np.var(m - data_w) / np.var(data_w))
+
+    # ---- (i) CNN median spectrum, interpolated onto the data pixels for residuals / R^2 ---
+    if c["fit"] is not None:
+        nn_w = np.interp(wl_w, c["wl_nm"], c["fit"])
+    else:
+        nn_w = np.full(wl_w.size, np.nan)
+
+    # ---- (iii) Bayes: rescale from "global data max = 1" to "window data max = 1" ---------
+    # (factor is exactly 1 when the spectrum peak lies inside the window)
+    wl_b, med, lo68, hi68 = bayes
+    f = 1.0 / ctx["data"][mask].max()
+    b_med, b_lo, b_hi = med[mask] * f, lo68[mask] * f, hi68[mask] * f
+
+    r2_nn, r2_d, r2_b = r2f(nn_w), r2f(fit_d), r2f(b_med)
+
+    # ---- parameter table ---------------------------------------------------------------
+    ph = c["params"]                                      # n, T_e, T_i0, T_i1, v0, v1, v2, v_e, f0 (physical units)
+    z_nn = cx.z_ints(ph[1], ph[0])[0]
+    col_nn = _cmp_column(ph[0] * 1e-6 / 1e18, ph[1], ph[2], ph[3], ph[4], ph[5], ph[6], ph[7], ph[8],
+                         float(z_nn[0]), float(z_nn[1]), r2_nn)
+    n_d = 10.0 ** p_d["log10_n"]
+    z_d = get_Z(p_d["T_e_0"], n_d, 1.0)
+    col_d = _cmp_column(n_d * 1e-6 / 1e18, p_d["T_e_0"], p_d["T_i_0"], p_d["T_i_1"], p_d["ion_speed_0"],
+                        p_d["ion_speed_1"], p_d["ion_speed_2"], p_d["electron_speed_0"], p_d["ifract_0"],
+                        z_d[0], z_d[1], r2_d)
+
+    def m_(k):
+        return float(summ.loc[summ.parameter == k, "median"].iloc[0])
+    col_b = _cmp_column(m_("n_e_1e18_cm3"), m_("T_e_0"), m_("T_i_0"), m_("T_i_1"), m_("ion_speed_0"),
+                        m_("ion_speed_1"), m_("ion_speed_2"), m_("electron_speed_0"), m_("ifract_0"),
+                        m_("Z_Ne"), m_("Z_Xe"), r2_b)
+    labels = ["n_e [1e18 cm^-3]", "T_e [eV]", "T_i,Ne [eV]", "T_i,H/Xe [eV]", "v_Ne [km/s]", "v_H [km/s]",
+              "v_Xe [km/s]", "v_e [km/s]", "f_Ne", "Z_Ne", "Z_Xe", "R^2 (window)"]
+    hdr = f"{'':<18s}{'NN':>10s}{'Direct':>10s}{'Bayes':>10s}"
+    rows = [f"{lab:<18s}" + "".join(f"{v:10.4g}" for v in vals)
+            for lab, vals in zip(labels, zip(col_nn, col_d, col_b))]
+    note = ("NN     = CNN median, not refined\n"
+            "Direct = plasmapy DE fit of the data in\n"
+            "         this window, full prior box\n"
+            "Bayes  = marginal posterior medians;\n"
+            "         curve = posterior-median spectrum")
+    logger.info(f"  window R^2:  NN = {r2_nn:.4f}   direct fit = {r2_d:.4f}   Bayes = {r2_b:.4f}")
+    logger.info("\n" + "\n".join([hdr] + rows))
+
+    # ---- figure ---------------------------------------------------------------------------
+    fig = plt.figure(figsize=(14.5, 6.8))
+    gs = fig.add_gridspec(2, 2, width_ratios=[2.2, 1.0], height_ratios=[3, 1], hspace=0.07, wspace=0.04)
+    ax = fig.add_subplot(gs[0, 0])
+    axr = fig.add_subplot(gs[1, 0], sharex=ax)
+    axt = fig.add_subplot(gs[:, 1])
+    axt.axis("off")
+
+    ax.fill_between(wl_w, b_lo, b_hi, color="tab:green", alpha=0.30, label="Bayes 68 % band")
+    ax.plot(wl_w, data_w, "k.", ms=3, label="Data")
+    if c["fit"] is not None:
+        ax.plot(c["wl_nm"], c["fit"], color="tab:red", lw=1.4, label=f"NN (not refined), R$^2$={r2_nn:.3f}")
+    ax.plot(wl_w, fit_d, color="tab:blue", lw=1.4, ls="--", label=f"Direct plasmapy fit, R$^2$={r2_d:.3f}")
+    ax.plot(wl_w, b_med, color="tab:green", lw=1.4, label=f"Bayes posterior median, R$^2$={r2_b:.3f}")
+    ax.axvline(ctx["probe_m"] * 1e9, color="red", lw=0.8, alpha=0.6)
+    ax.set_ylabel("Skw (normalised to window max)")
+    ax.set_title(f"Shot {shot} fiber {fiber}: CNN window {lo_nm:.2f}-{hi_nm:.2f} nm  "
+                 f"-  NN vs direct fit vs Bayes")
+    ax.legend(fontsize=8, loc="upper right")
+    ax.grid(alpha=0.3)
+    plt.setp(ax.get_xticklabels(), visible=False)
+
+    axr.axhline(0, color="k", lw=0.6)
+    axr.plot(wl_w, data_w - nn_w, color="tab:red", lw=0.8, label="NN")
+    axr.plot(wl_w, data_w - fit_d, color="tab:blue", lw=0.8, label="Direct")
+    axr.plot(wl_w, data_w - b_med, color="tab:green", lw=0.8, label="Bayes")
+    axr.set_xlabel("Wavelength (nm)")
+    axr.set_ylabel("data - model")
+    axr.set_xlim(lo_nm, hi_nm)
+    axr.legend(fontsize=7, ncol=3, loc="upper right")
+    axr.grid(alpha=0.3)
+
+    axt.text(0.0, 1.0, "\n".join([hdr, "-" * len(hdr)] + rows), transform=axt.transAxes, ha="left", va="top",
+             family="monospace", fontsize=8)
+    axt.text(0.0, 0.40, note, transform=axt.transAxes, ha="left", va="top", family="monospace",
+             fontsize=7, color="0.3")
+
+    pd.DataFrame({"wavelength_nm": wl_w, "data": data_w, "nn": nn_w, "direct_fit": fit_d,
+                  "bayes_median": b_med, "bayes_lo68": b_lo, "bayes_hi68": b_hi}
+                 ).to_csv(f"{out_prefix}_cnn_comparison.csv", index=False)
+    _finish(fig, f"{out_prefix}_cnn_comparison.png")
+
+
+# ----------------------------------------------------------------
 # One full run for one fiber / one seed
 # ----------------------------------------------------------------
-def analyse(df, fiber, run_id, narrowed, narrow_info):
+def analyse(df, fiber, run_id, narrowed, narrow_info, cnn_out=None):
     os.makedirs(OUT_DIR, exist_ok=True)
     tag = f"fiber{fiber}_run{run_id}"
     out_prefix = os.path.join(OUT_DIR, tag)
@@ -998,6 +1183,17 @@ def analyse(df, fiber, run_id, narrowed, narrow_info):
         pd.DataFrame({"wavelength_nm": wl_nm, "data": data, "de_fit": fit_de,
                       "posterior_median": med, "lo68": lo68, "hi68": hi68}
                      ).to_csv(f"{out_prefix}_fit_spectrum.csv", index=False)
+
+        # ---- 6. NN vs direct plasmapy fit vs Bayes on the CNN window ---------------------
+        if CNN_COMPARISON_FIG:
+            if cnn_out is None:
+                logger.warning("CNN comparison figure skipped: no CNN prediction available for this fiber")
+            else:
+                try:
+                    plot_cnn_comparison(ctx, cnn_out, (wl_nm, med, lo68, hi68), summ, out_prefix, fiber, run_id)
+                except Exception as e:
+                    logger.warning(f"CNN comparison figure failed ({type(e).__name__}: {e})")
+
         logger.info(f"Saved everything to {OUT_DIR}  (prefix {tag})")
         return summ
     finally:
@@ -1014,13 +1210,21 @@ def main():
     rng = np.random.default_rng(0)
     for fiber in FIBERS:
         df = pd.read_csv(csv_path(fiber))
+        cnn_out, cnn_msg = None, "CNN disabled"
+        if USE_CNN or CNN_COMPARISON_FIG:
+            cnn_out, cnn_msg = cnn_predict(df)          # CNN is run once per fiber (no refinement)
+            if cnn_out is None:
+                logger.warning(f"fiber {fiber}: {cnn_msg}")
         if USE_CNN:
-            narrowed, info = cnn_priors(df, full, rng)
+            if cnn_out is None:
+                narrowed, info = dict(full), f"{cnn_msg} -> full priors"
+            else:
+                narrowed, info = cnn_priors(cnn_out, full, rng)
         else:
             narrowed, info = dict(full), "CNN disabled -> full priors"
         logger.info(f"fiber {fiber}: {info}")
         for run_id in RUN_IDS:
-            analyse(df, fiber, run_id, narrowed, info)
+            analyse(df, fiber, run_id, narrowed, info, cnn_out)
 
 
 if __name__ == "__main__":        # required: multiprocessing on macOS uses 'spawn'

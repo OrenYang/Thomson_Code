@@ -73,16 +73,16 @@ PROBE_NM, SCATTER_DEG = 526.5, 90.0
 # ---- ionization: Z from FLYCHK tables (see docstring for the file format)
 Z_TABLES       = {"Ne": "zforNe.txt", "Xe": "zforXe.txt"}
 Z_OVERRIDE     = {"Ne": None, "Xe": None}   # int -> fixed charge state for that element (like ION_SPECIES_OVERRIDE)
-Z_SCALE_JITTER = 0.0                   # Z_used = round(Zbar * (1 + N(0, this))) in the training data; 0 = exact lookup
+Z_SCALE_JITTER = 0.1                   # Z_used = round(Zbar * (1 + N(0, this))) in the training data; 0 = exact lookup
 XE_TO_H        = 0.0065                  # ifract_Xe / ifract_H, fixed as in your fits
 
 # ---- fit bounds ('n' in m^-3, T in eV, speeds in m/s).  Used for CNN target scaling and the refinement fit.
-FIT_BOUNDS = {"n": (1e23, 1e27), "T_e_0": (0.5, 800.), "T_i_0": (10., 5000.), "T_i_1": (1., 500.),
+FIT_BOUNDS = {"n": (1e23, 1e27), "T_e_0": (1, 800), "T_i_0": (10, 3000.), "T_i_1": (10, 3000.),
               "ion_speed_0": (-5e5, 5e5), "ion_speed_1": (-5e5, 5e5), "ion_speed_2": (-5e5, 5e5),
-              "electron_speed_0": (-5e5, 5e5), "ifract_0": (0., 0.6)}
+              "electron_speed_0": (-1e6, 1e6), "ifract_0": (0, 1)}
 
 # ---- density prior (cm^-3).  No independent measurement exists, so n is drawn from this prior in log10.
-DENSITY_CORE_CM3      = (1e18, 1e20)     # focus range
+DENSITY_CORE_CM3      = (1e18, 5e20)     # focus range
 DENSITY_TAIL_CM3      = (1e17, 1e21)     # occasional wider draws
 DENSITY_CORE_FRACTION = 0.80             # P(core draw); the rest is log-uniform over the tail range
                                          # -> ~45 % of samples in 1e18-1e19, ~45 % in 1e19-1e20, ~5 % in each outer decade
@@ -96,11 +96,11 @@ V_REL_BOUNDS  = (-5e5, 5e5)              # prior range of v_rel (electron speed 
 INIT_VALUES = {"n": 5e24, "T_e_0": 50., "T_i_0": 150., "T_i_1": 150., "ion_speed_0": 0., "ion_speed_1": 0.,
                "f_Xe_H": 0.5, "v_rel_e_H": 0., "electron_speed_0": 0., "ifract_0": 0.4}
 LOG_PARAMS  = ["n", "T_e_0", "T_i_0", "T_i_1"]            # CNN output is scaled in log10 for these (linear for the rest)
-SAMPLE_LOG  = LOG_PARAMS + ["ifract_0"]                   # drawn log-uniformly / log-normally
+SAMPLE_LOG  = LOG_PARAMS                                  # drawn log-uniformly / log-normally
 LOG_FLOOR   = 1e-3
 
 # ---- how the other training parameters are drawn around the profile
-MIX          = (0.60, 0.30, 0.10)       # profile-anchored / widened envelope / full fit bounds
+MIX          = (0.50, 0.30, 0.20)       # profile-anchored / widened envelope / full fit bounds
 JITTER_FLOOR = {"n": 0.35, "T_e_0": 0.20, "T_i_0": 0.20, "T_i_1": 0.30,        # decades for log params,
                 "ion_speed_0": 5e4, "ion_speed_1": 6e4, "f_Xe_H": 0.25,        # m/s for speeds (f_Xe_H: ratio)
                 "electron_speed_0": 0.0, "v_rel_e_H": 0.0, "ifract_0": 0.15}
@@ -122,7 +122,7 @@ NOISE_MAX_FRAC  = 0.05
 PATIENCE        = 8
 TIME_BUDGET_MIN = None
 LIVE_PLOTS      = True
-LIVE_EVERY, LIVE_N = 1, 3000
+LIVE_EVERY, LIVE_N = 5, 3000
 LIVE_SPECTRA     = 6
 
 # ---- analysis / refinement fit
@@ -377,6 +377,7 @@ class Sampler:
         self.mix = np.array(cfg["mix"], float)
         self.j_n, self.j_e = names.index("n"), names.index(cx.ename)
         self.j_f = names.index("f_Xe_H")
+        self.j_i = names.index("ifract_0")
         prof = cfg.get("profile"); self.PW = None
         if prof:
             Mn, Sn = net_profile(cx, prof); M = np.clip(Mn, lo, hi); self.PW = self._w(M)
@@ -415,6 +416,7 @@ class Sampler:
         if len(iB): W[iB] = rg.uniform(self.env_lo, self.env_hi, (len(iB), NP))     # mode 1: widened envelope
         W[:, self.j_n] = self.sample_density(n, rg)                                 # density: own prior, whatever the mode
         W[:, self.j_e] = rg.uniform(self.lo_w[self.j_e], self.hi_w[self.j_e], n)    # electron (relative) speed: full range
+        W[:, self.j_i] = rg.uniform(0,1,n)
         TH = W.copy(); TH[:, self.islog] = 10 ** W[:, self.islog]
         return TH, mode
 
@@ -575,7 +577,7 @@ def make_loss():
         u_true = tf.cast(y_true, p.dtype)[:, :NP]
         mu, sig, a, b = p[:, :NN_], p[:, NN_:2 * NN_], p[:, 2 * NN_], p[:, 2 * NN_ + 1]
         nll_n = tf.reduce_sum(c + tf.math.log(sig) + 0.5 * tf.square((u_true[:, :NN_] - mu) / sig), -1)
-        yb = tf.clip_by_value(u_true[:, NN_], 5e-6, 0.995)
+        yb = tf.clip_by_value(u_true[:, NN_], 5e-6, 1 - 5e-6)
         nll_b = -(tf.math.lgamma(a + b) - tf.math.lgamma(a) - tf.math.lgamma(b) + (a - 1) * tf.math.log(yb) + (b - 1) * tf.math.log1p(-yb))
         mae = tf.reduce_mean(tf.abs(u_true - tf.concat([mu, (a / (a + b))[:, None]], -1)), -1)
         return tf.reduce_mean(nll_n + nll_b + mae)
